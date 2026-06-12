@@ -1,0 +1,883 @@
+diff --git a/Makefile b/Makefile
+index 5a4671c..5bf28de 100644
+--- a/Makefile
++++ b/Makefile
+@@ -72,7 +72,6 @@ CFLAGS += -fno-builtin-memcpy -Wno-main
+ CFLAGS += -fno-builtin-printf -fno-builtin-fprintf -fno-builtin-vprintf
+ CFLAGS += -I.
+ CFLAGS += $(shell $(CC) -fno-stack-protector -E -x c /dev/null >/dev/null 2>&1 && echo -fno-stack-protector)
+-
+ # Scheduler selection
+ ifdef SCHEDULER
+ CFLAGS += -D$(SCHEDULER)
+@@ -149,6 +148,10 @@ UPROGS=\
+ 	$U/_dorphan\
+ 	$U/_readcount\
+ 	$U/_schedulertest\
++	$U/_cfstest\
++	$U/_simplecfs\
++	$U/_cfsadvanced\
++	$U/_simpletest\
+ 
+ fs.img: mkfs/mkfs README $(UPROGS)
+ 	mkfs/mkfs fs.img README $(UPROGS)
+diff --git a/kernel/file.c b/kernel/file.c
+index a0a27fa..269dc28 100644
+--- a/kernel/file.c
++++ b/kernel/file.c
+@@ -18,11 +18,11 @@ struct {
+   struct spinlock lock;
+   struct file file[NFILE];
+ } ftable;
+-
++//############## LLM Generated Code Begins ##############
+ // External declarations for read counter
+ extern uint64 total_bytes_read;
+ extern struct spinlock read_count_lock;
+-
++//############## LLM Generated Code Ends ##############
+ void
+ fileinit(void)
+ {
+diff --git a/kernel/param.h b/kernel/param.h
+index cd2a41c..4f611b9 100644
+--- a/kernel/param.h
++++ b/kernel/param.h
+@@ -13,3 +13,9 @@
+ #define MAXPATH      128   // maximum file path name
+ #define USERSTACK    1     // user stack pages
+ 
++//############## LLM Generated Code Begins ##############
++// CFS Scheduler constants
++#define TARGET_LATENCY    48   // Target latency in ticks
++#define MIN_TIME_SLICE    1    // Minimum time slice in ticks
++//############## LLM Generated Code Ends ##############
++
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 5c5b2aa..8c22d99 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -6,6 +6,17 @@
+ #include "proc.h"
+ #include "defs.h"
+ 
++//############## LLM Generated Code Begins ##############
++// Pre-calculated weights for nice values from -20 to 19.
++// weight = 1024 / (1.25 ^ nice)
++// This array is non-static to be accessible by sys_set_priority.
++const int nice_to_weight[40] = {
++  88761, 71755, 56364, 46273, 36421, 29156, 23257, 18705, 14949,
++  11916, 9548, 7620, 6100, 4875, 3904, 3121, 2501, 1991, 1586,
++  1277, 1024, 820, 655, 526, 423, 335, 272, 215, 172, 137, 110,
++  87, 70, 56, 45, 36, 29, 23, 18, 15
++};
++//############## LLM Generated Code Ends ##############
+ struct cpu cpus[NCPU];
+ 
+ struct proc proc[NPROC];
+@@ -14,7 +25,12 @@ struct proc *initproc;
+ 
+ int nextpid = 1;
+ struct spinlock pid_lock;
++//############## LLM Generated Code Begins ##############
+ 
++uint64 next_creation_time = 1;      // ADDED
++struct spinlock creation_time_lock;
++
++//############## LLM Generated Code Ends ##############
+ extern void forkret(void);
+ static void freeproc(struct proc *p);
+ 
+@@ -51,6 +67,7 @@ procinit(void)
+   
+   initlock(&pid_lock, "nextpid");
+   initlock(&wait_lock, "wait_lock");
++  initlock(&creation_time_lock, "creation_time");   // ADDED
+   for(p = proc; p < &proc[NPROC]; p++) {
+       initlock(&p->lock, "proc");
+       p->state = UNUSED;
+@@ -110,6 +127,25 @@ static struct proc*
+ allocproc(void)
+ {
+   struct proc *p;
++  //############## LLM Generated Code Begins ##############
++  uint64 min_vruntime = 0;
++
++  // Find the minimum vruntime among all runnable processes for fairness.
++  // A new process should start with this vruntime.
++  int found_runnable = 0;
++  for(struct proc *p_search = proc; p_search < &proc[NPROC]; p_search++) {
++    if(p_search->state == RUNNABLE) {
++      if(found_runnable == 0 || p_search->vruntime < min_vruntime) {
++        min_vruntime = p_search->vruntime;
++        found_runnable = 1;
++      }
++    }
++  }
++  // If no runnable process was found, start at 0.
++  if (min_vruntime == -1) {
++    min_vruntime = 0;
++  }
++//############## LLM Generated Code Ends##############
+ 
+   for(p = proc; p < &proc[NPROC]; p++) {
+     acquire(&p->lock);
+@@ -124,6 +160,19 @@ allocproc(void)
+ found:
+   p->pid = allocpid();
+   p->state = USED;
++  //############## LLM Generated Code Begins ##############
++
++  // Initialize CFS values
++  p->nice = 0; // Default nice value
++  p->weight = nice_to_weight[p->nice + 20];
++  p->vruntime = min_vruntime; // Start with 0, will be updated
++  p->time_slice = 0;
++
++  // Assign creation time  // ADDED BLOCK
++  acquire(&creation_time_lock);
++  p->creation_time = next_creation_time++;
++  release(&creation_time_lock);
++  //############## LLM Generated Code Ends ##############
+ 
+   // Allocate a trapframe page.
+   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
+@@ -145,13 +194,6 @@ found:
+   memset(&p->context, 0, sizeof(p->context));
+   p->context.ra = (uint64)forkret;
+   p->context.sp = p->kstack + PGSIZE;
+-  
+-  // Initialize scheduling fields
+-  p->ctime = ticks;        // Creation time for FCFS
+-  p->nice = 0;             // Default nice value
+-  p->vruntime = 0;         // Virtual runtime for CFS
+-  p->runtime = 0;          // Total runtime
+-  p->time_slice = 0;       // Current time slice
+ 
+   return p;
+ }
+@@ -175,6 +217,7 @@ freeproc(struct proc *p)
+   p->chan = 0;
+   p->killed = 0;
+   p->xstate = 0;
++  p->creation_time = 0; // ADDED
+   p->state = UNUSED;
+ }
+ 
+@@ -279,6 +322,27 @@ kfork(void)
+     return -1;
+   }
+   np->sz = p->sz;
++  //############## LLM Generated Code Begins ##############
++
++  // Inherit parent's nice value and vruntime
++  np->nice = p->nice;
++  np->weight = p->weight;
++  // np->vruntime = p->vruntime;
++  uint64 min_vruntime = -1;
++  for(struct proc *p_search = proc; p_search < &proc[NPROC]; p_search++) {
++    if(p_search->state == RUNNABLE) {
++      if(min_vruntime == -1 || p_search->vruntime < min_vruntime) {
++        min_vruntime = p_search->vruntime;
++      }
++    }
++  }
++  if(min_vruntime == -1) {
++    // If no other runnable procs, inherit parent's vruntime as a fallback.
++    np->vruntime = p->vruntime;
++  } else {
++    np->vruntime = min_vruntime;
++  }
++//############## LLM Generated Code Ends ##############
+ 
+   // copy saved user registers.
+   *(np->trapframe) = *(p->trapframe);
+@@ -432,105 +496,151 @@ scheduler(void)
+   struct cpu *c = mycpu();
+ 
+   c->proc = 0;
++  //############## LLM Generated Code Begins ##############
+   for(;;){
+-    // The most recent process to run may have had interrupts
+-    // turned off; enable them to avoid a deadlock if all
+-    // processes are waiting. Then turn them back off
+-    // to avoid a possible race between an interrupt
+-    // and wfi.
++    // Avoid deadlock by ensuring that devices can interrupt.
+     intr_on();
+-    intr_off();
+ 
+-    int found = 0;
+-    
+-#ifdef FCFS
+-    // First Come First Serve Scheduler
+-    struct proc *earliest_proc = 0;
+-    uint64 earliest_time = 0xffffffffffffffff; // Maximum uint64 value
+-    
++    #ifdef CFS
++    // COMPLETELY FAIR SCHEDULER (CFS) - CORRECTED VERSION
++    int num_runnable = 0;
+     for(p = proc; p < &proc[NPROC]; p++) {
+       acquire(&p->lock);
+-      if(p->state == RUNNABLE && p->ctime < earliest_time) {
+-        if(earliest_proc) {
+-          release(&earliest_proc->lock);
+-        }
+-        earliest_proc = p;
+-        earliest_time = p->ctime;
+-        continue; // Keep the lock on the earliest process
++      if(p->state == RUNNABLE) {
++        num_runnable++;
+       }
+       release(&p->lock);
+     }
+-    
+-    if(earliest_proc) {
+-      // Switch to the earliest process
+-      earliest_proc->state = RUNNING;
+-      c->proc = earliest_proc;
+-      swtch(&c->context, &earliest_proc->context);
+-      
+-      // Process is done running
+-      c->proc = 0;
+-      release(&earliest_proc->lock);
+-      found = 1;
++
++    int slice = TARGET_LATENCY;
++    if (num_runnable > 0) {
++      slice = TARGET_LATENCY / num_runnable;
+     }
+-    
+-#elif defined(CFS)
+-    // Completely Fair Scheduler
++    if (slice < MIN_TIME_SLICE) {
++      slice = MIN_TIME_SLICE;
++    }
++
+     struct proc *best_proc = 0;
+-    uint64 min_vruntime = 0xffffffffffffffff;
+-    int runnable_count = 0;
+-    
+-    // Count runnable processes and find the one with minimum vruntime
++
++    if (num_runnable > 2) {
++      printf("\n[%d]\n", ticks);
++      for(p = proc; p < &proc[NPROC]; p++) {
++        if(p->state == RUNNABLE) {
++          printf("PID: %d | vRuntime: %ld\n", p->pid, p->vruntime);
++        }
++      }
++    }
++
++    uint64 min_vruntime = (uint64)-1;  // Start with max value
++
++    // Find the runnable process with the smallest vruntime.
+     for(p = proc; p < &proc[NPROC]; p++) {
+       acquire(&p->lock);
+       if(p->state == RUNNABLE) {
+-        runnable_count++;
+-        if(p->vruntime < min_vruntime) {
++        if(best_proc == 0 || p->vruntime < min_vruntime) {
+           if(best_proc) {
+-            release(&best_proc->lock);
++            release(&best_proc->lock);  // Release previous best
+           }
+           best_proc = p;
+           min_vruntime = p->vruntime;
+-          continue; // Keep the lock
++          // Keep lock held on best_proc
++        } else {
++          release(&p->lock);
+         }
++      } else {
++        release(&p->lock);
+       }
+-      release(&p->lock);
+     }
+-    
++
+     if(best_proc) {
+-      // Calculate time slice: target_latency / runnable_count, min 3 ticks
+-      int target_latency = 48;
+-      int time_slice = target_latency / runnable_count;
+-      if(time_slice < 3) time_slice = 3;
+-      best_proc->time_slice = time_slice;
+-      
+-      // Switch to the best process
+-      best_proc->state = RUNNING;
+-      c->proc = best_proc;
+-      
+-      printf("[Scheduler Tick]\n");
+-      // Print all runnable processes and their vruntime
+-      for(p = proc; p < &proc[NPROC]; p++) {
+-        acquire(&p->lock);
+-        if(p->state == RUNNABLE || p == best_proc) {
+-          printf("PID: %d | vRuntime: %d\n", p->pid, (int)p->vruntime);
++      // printf("--> Scheduling PID %d (lowest vRuntime)\n", best_proc->pid);
++      if (num_runnable > 2) {
++        printf("--> Scheduling PID %d (lowest vRuntime)\n", best_proc->pid);
++      }
++      // best_proc lock is already held
++      if(best_proc->state == RUNNABLE) {
++        best_proc->time_slice = slice; // Assign calculated time slice
++        best_proc->state = RUNNING;
++        c->proc = best_proc;
++        swtch(&c->context, &best_proc->context);
++        c->proc = 0;
++        best_proc->vruntime += (best_proc->time_slice * 1024) / best_proc->weight;
++      }
++      release(&best_proc->lock);
++    } else {
++      // No runnable processes; wait for an interrupt.
++      asm volatile("wfi");
++    }
++
++#elif FCFS
++    // FCFS SCHEDULER
++    // int num_runnable = 0;
++    // for(struct proc *p_check = proc; p_check < &proc[NPROC]; p_check++) {
++    //   acquire(&p_check->lock);
++    //   if(p_check->state == RUNNABLE) {
++    //     num_runnable++;
++    //   }
++    //   release(&p_check->lock);
++    // }
++
++    struct proc *earliest_proc = 0;
++
++    // Find the runnable process with the earliest creation time.
++    for(p = proc; p < &proc[NPROC]; p++) {
++      acquire(&p->lock);
++      if(p->state == RUNNABLE) {
++        if (earliest_proc == 0 || p->creation_time < earliest_proc->creation_time) {
++          if (earliest_proc) {
++            release(&earliest_proc->lock);
++          }
++          earliest_proc = p;
++          continue; // Continue loop with lock held on earliest_proc
+         }
+-        release(&p->lock);
+       }
+-      printf("--> Scheduling PID %d (lowest vRuntime)\n", best_proc->pid);
+-      
+-      swtch(&c->context, &best_proc->context);
+-      
+-      // Process is done running
++      release(&p->lock);
++    }
++
++    if(earliest_proc){
++      // if (num_runnable > 2) {
++      //   acquire(&tickslock);
++      //   printf("\n[FCFS Tick %d] Running process %d\n", ticks, earliest_proc->pid);
++      //   release(&tickslock);
++      // }
++      // A runnable process was found, run it.
++      earliest_proc->state = RUNNING;
++      c->proc = earliest_proc;
++      swtch(&c->context, &earliest_proc->context);
++
++      // Process is done running for now.
+       c->proc = 0;
+-      release(&best_proc->lock);
+-      found = 1;
++      release(&earliest_proc->lock);
++      
++    } else {
++      // No runnable processes; wait for an interrupt.
++      asm volatile("wfi");
+     }
+-    
+ #else
+-    // Default Round Robin Scheduler
++    // ROUND ROBIN SCHEDULER
++    int num_runnable = 0;
++    for(struct proc *p_check = proc; p_check < &proc[NPROC]; p_check++) {
++      acquire(&p_check->lock);
++      if(p_check->state == RUNNABLE) {
++        num_runnable++;
++      }
++      release(&p_check->lock);
++    }
++    int found = 0;
++    
+     for(p = proc; p < &proc[NPROC]; p++) {
+       acquire(&p->lock);
+       if(p->state == RUNNABLE) {
++          if (num_runnable > 2) {
++            acquire(&tickslock);
++            printf("\n[Round Robin Tick %d] Running process %d\n", ticks, p->pid);
++            release(&tickslock);
++        }
++
++        // ############## LLM Generated Code Ends ##############
+         // Switch to chosen process.  It is the process's job
+         // to release its lock and then reacquire it
+         // before jumping back to us.
+@@ -545,14 +655,14 @@ scheduler(void)
+       }
+       release(&p->lock);
+     }
+-#endif
+-    
+     if(found == 0) {
+       // nothing to run; stop running on this core until an interrupt.
+       asm volatile("wfi");
+     }
++    #endif
++  }
+   }
+-}
++
+ 
+ // Switch to scheduler.  Must hold only p->lock
+ // and have changed proc->state. Saves and restores
+@@ -587,26 +697,6 @@ yield(void)
+ {
+   struct proc *p = myproc();
+   acquire(&p->lock);
+-  
+-#ifdef CFS
+-  // Update vruntime for CFS scheduler
+-  // Calculate weight based on nice value: weight = 1024 / (1.25 ^ nice)
+-  int weight = 1024;
+-  if(p->nice > 0) {
+-    for(int i = 0; i < p->nice && i < 19; i++) {
+-      weight = (weight * 4) / 5; // Divide by 1.25
+-    }
+-  } else if(p->nice < 0) {
+-    for(int i = 0; i > p->nice && i > -20; i--) {
+-      weight = (weight * 5) / 4; // Multiply by 1.25
+-    }
+-  }
+-  
+-  // Update vruntime: vruntime += (1024 / weight) * time_slice
+-  p->vruntime += (1024 * p->time_slice) / weight;
+-  p->runtime += p->time_slice;
+-#endif
+-  
+   p->state = RUNNABLE;
+   sched();
+   release(&p->lock);
+@@ -670,7 +760,7 @@ sleep(void *chan, struct spinlock *lk)
+   p->chan = chan;
+   p->state = SLEEPING;
+ 
+-  sched();
++  sched();  
+ 
+   // Tidy up.
+   p->chan = 0;
+@@ -796,7 +886,15 @@ procdump(void)
+       state = states[p->state];
+     else
+       state = "???";
++      //############## LLM Generated Code Begins ##############
++    #if defined(CFS)
++    printf("%d %s %s nice=%d vruntime=%ld", p->pid, state, p->name, p->nice, p->vruntime);
++    #elif defined(FCFS)
++    printf("%d %s %s (creation time: %ld)", p->pid, state, p->name, p->creation_time);
++    #else
+     printf("%d %s %s", p->pid, state, p->name);
++    #endif
+     printf("\n");
+   }
+ }
++//############## LLM Generated Code Ends ##############
+\ No newline at end of file
+diff --git a/kernel/proc.h b/kernel/proc.h
+index 8f03c3f..179e28b 100644
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -111,4 +111,11 @@ struct proc {
+   uint64 vruntime;             // Virtual runtime (for CFS)
+   uint64 runtime;              // Total runtime in ticks
+   int time_slice;              // Current time slice for CFS
++  //############## LLM Generated Code Begins ##############
++  //############## LLM Generated Code Begins ##############
++  uint64 last_run;             // Last tick when scheduled (for CFS vruntime)
++  int weight;                  // Scheduling weight for CFS
++  uint64 creation_time;        // Creation time for FCFS
++  //############## LLM Generated Code Ends ##############
+ };
++//############## LLM Generated Code Ends ##############
+diff --git a/kernel/syscall.c b/kernel/syscall.c
+index b694c91..39760ff 100644
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -102,6 +102,10 @@ extern uint64 sys_link(void);
+ extern uint64 sys_mkdir(void);
+ extern uint64 sys_close(void);
+ extern uint64 sys_getreadcount(void);
++//############## LLM Generated Code Begins ##############
++extern uint64 sys_set_priority(void);
++extern uint64 sys_get_vruntime(void);
++//############## LLM Generated Code Ends ##############
+ 
+ // An array mapping syscall numbers from syscall.h
+ // to the function that handles the system call.
+@@ -128,7 +132,11 @@ static uint64 (*syscalls[])(void) = {
+ [SYS_mkdir]   sys_mkdir,
+ [SYS_close]   sys_close,
+ [SYS_getreadcount] sys_getreadcount,
++//############## LLM Generated Code Begins ##############
++[SYS_set_priority] sys_set_priority,
++[SYS_get_vruntime] sys_get_vruntime,
+ };
++//############## LLM Generated Code Ends ##############
+ 
+ void
+ syscall(void)
+diff --git a/kernel/syscall.h b/kernel/syscall.h
+index 0cf477a..83d3755 100644
+--- a/kernel/syscall.h
++++ b/kernel/syscall.h
+@@ -21,3 +21,7 @@
+ #define SYS_mkdir  20
+ #define SYS_close  21
+ #define SYS_getreadcount 22
++//############## LLM Generated Code Begins ##############
++#define SYS_set_priority 23
++#define SYS_get_vruntime 24
++//############## LLM Generated Code Ends ##############
+diff --git a/kernel/sysfile.c b/kernel/sysfile.c
+index 5147277..19c339f 100644
+--- a/kernel/sysfile.c
++++ b/kernel/sysfile.c
+@@ -15,11 +15,11 @@
+ #include "sleeplock.h"
+ #include "file.h"
+ #include "fcntl.h"
+-
+ // Global counter for total bytes read by read() system call
+ uint64 total_bytes_read = 0;
+ struct spinlock read_count_lock;
+ 
++
+ // Fetch the nth word-sized system call argument as a file descriptor
+ // and return both the descriptor and the corresponding struct file.
+ static int
+@@ -81,7 +81,7 @@ sys_read(void)
+   argint(2, &n);
+   if(argfd(0, 0, &f) < 0)
+     return -1;
+-  
++  //############## LLM Generated Code Begins ##############
+   bytes_read = fileread(f, p, n);
+   
+   if(bytes_read > 0) {
+@@ -89,7 +89,7 @@ sys_read(void)
+     total_bytes_read += bytes_read;
+     release(&read_count_lock);
+   }
+-  
++  //############## LLM Generated Code Ends ##############
+   return bytes_read;
+ }
+ 
+@@ -517,6 +517,7 @@ sys_pipe(void)
+   }
+   return 0;
+ }
++//############## LLM Generated Code Begins ##############
+ 
+ uint64
+ sys_getreadcount(void)
+@@ -529,3 +530,4 @@ sys_getreadcount(void)
+   
+   return count;
+ }
++//############## LLM Generated Code Ends ##############
+diff --git a/kernel/sysproc.c b/kernel/sysproc.c
+index 3044d00..500b4e6 100644
+--- a/kernel/sysproc.c
++++ b/kernel/sysproc.c
+@@ -105,3 +105,28 @@ sys_uptime(void)
+   release(&tickslock);
+   return xticks;
+ }
++//############## LLM Generated Code Begins ##############
++
++uint64
++sys_set_priority(void)
++{
++  extern const int nice_to_weight[40];  // Reference to the weight table
++  int priority;
++  argint(0, &priority);
++  if(priority < -20) priority = -20;
++  if(priority > 19) priority = 19;
++  struct proc *p = myproc();
++  acquire(&p->lock);
++  p->nice = priority;
++  p->weight = nice_to_weight[priority + 20];  // Update weight as well
++  release(&p->lock);
++  return 0;
++}
++
++uint64
++sys_get_vruntime(void)
++{
++  struct proc *p = myproc();
++  return p->vruntime;
++}
++//############## LLM Generated Code Ends ##############
+\ No newline at end of file
+diff --git a/test-xv6.py b/test-xv6.py
+old mode 100755
+new mode 100644
+diff --git a/user/printf.c b/user/printf.c
+index 75546f4..b2bcaaa 100644
+--- a/user/printf.c
++++ b/user/printf.c
+@@ -6,54 +6,39 @@
+ 
+ static char digits[] = "0123456789ABCDEF";
+ 
+-static void
+-putc(int fd, char c)
+-{
+-  write(fd, &c, 1);
+-}
+-
+-static void
+-printint(int fd, long long xx, int base, int sgn)
+-{
+-  char buf[20];
+-  int i, neg;
+-  unsigned long long x;
+-
+-  neg = 0;
+-  if(sgn && xx < 0){
+-    neg = 1;
+-    x = -xx;
+-  } else {
+-    x = xx;
+-  }
+-
+-  i = 0;
+-  do{
+-    buf[i++] = digits[x % base];
+-  }while((x /= base) != 0);
+-  if(neg)
+-    buf[i++] = '-';
+-
+-  while(--i >= 0)
+-    putc(fd, buf[i]);
+-}
+-
+-static void
+-printptr(int fd, uint64 x) {
+-  int i;
+-  putc(fd, '0');
+-  putc(fd, 'x');
+-  for (i = 0; i < (sizeof(uint64) * 2); i++, x <<= 4)
+-    putc(fd, digits[x >> (sizeof(uint64) * 8 - 4)]);
+-}
++// Note: Previous helper functions putc/printint/printptr are removed since
++// buffered vprintf writes directly to reduce interleaving.
+ 
+ // Print to the given fd. Only understands %d, %x, %p, %c, %s.
+ void
+ vprintf(int fd, const char *fmt, va_list ap)
+ {
++  //############## LLM Generated Code Begins ##############
++  // Buffer output locally to reduce interleaving across processes.
++  // Keep reasonably large, but bounded.
++  char out[512];
++  int oi = 0;
+   char *s;
+   int c0, c1, c2, i, state;
+ 
++  // Append helpers implemented as macros to avoid non-standard nested functions.
++  #define FLUSH() do { \
++    if (oi > 0) { \
++      write(fd, out, oi); \
++      oi = 0; \
++    } \
++  } while (0)
++
++  #define APPEND(ch) do { \
++    if (oi < (int)sizeof(out)) { \
++      out[oi++] = (char)(ch); \
++    } else { \
++      write(fd, out, oi); \
++      oi = 0; \
++      out[oi++] = (char)(ch); \
++    } \
++  } while (0)
++
+   state = 0;
+   for(i = 0; fmt[i]; i++){
+     c0 = fmt[i] & 0xff;
+@@ -61,58 +46,95 @@ vprintf(int fd, const char *fmt, va_list ap)
+       if(c0 == '%'){
+         state = '%';
+       } else {
+-        putc(fd, c0);
++        APPEND(c0);
+       }
+     } else if(state == '%'){
+       c1 = c2 = 0;
+       if(c0) c1 = fmt[i+1] & 0xff;
+       if(c1) c2 = fmt[i+2] & 0xff;
+       if(c0 == 'd'){
+-        printint(fd, va_arg(ap, int), 10, 1);
++        long long val = va_arg(ap, int);
++        char buf[32]; int j = 0; int neg = 0; unsigned long long x;
++        if(val < 0){ neg = 1; x = (unsigned long long)(-val); } else { x = (unsigned long long)val; }
++        do { buf[j++] = digits[x % 10]; } while((x /= 10) != 0);
++        if(neg) buf[j++] = '-';
++        while(--j >= 0) APPEND(buf[j]);
+       } else if(c0 == 'l' && c1 == 'd'){
+-        printint(fd, va_arg(ap, uint64), 10, 1);
++        long long val = va_arg(ap, uint64);
++        char buf[32]; int j = 0; int neg = 0; unsigned long long x;
++        if((long long)val < 0){ neg = 1; x = (unsigned long long)(-(long long)val); } else { x = (unsigned long long)val; }
++        do { buf[j++] = digits[x % 10]; } while((x /= 10) != 0);
++        if(neg) buf[j++] = '-';
++        while(--j >= 0) APPEND(buf[j]);
+         i += 1;
+       } else if(c0 == 'l' && c1 == 'l' && c2 == 'd'){
+-        printint(fd, va_arg(ap, uint64), 10, 1);
++        long long val = va_arg(ap, uint64);
++        char buf[32]; int j = 0; int neg = 0; unsigned long long x;
++        if((long long)val < 0){ neg = 1; x = (unsigned long long)(-(long long)val); } else { x = (unsigned long long)val; }
++        do { buf[j++] = digits[x % 10]; } while((x /= 10) != 0);
++        if(neg) buf[j++] = '-';
++        while(--j >= 0) APPEND(buf[j]);
+         i += 2;
+       } else if(c0 == 'u'){
+-        printint(fd, va_arg(ap, uint32), 10, 0);
++        unsigned long long x = (unsigned long long)va_arg(ap, uint32);
++        char buf[32]; int j = 0;
++        do { buf[j++] = digits[x % 10]; } while((x /= 10) != 0);
++        while(--j >= 0) APPEND(buf[j]);
+       } else if(c0 == 'l' && c1 == 'u'){
+-        printint(fd, va_arg(ap, uint64), 10, 0);
++        unsigned long long x = va_arg(ap, uint64);
++        char buf[32]; int j = 0;
++        do { buf[j++] = digits[x % 10]; } while((x /= 10) != 0);
++        while(--j >= 0) APPEND(buf[j]);
+         i += 1;
+       } else if(c0 == 'l' && c1 == 'l' && c2 == 'u'){
+-        printint(fd, va_arg(ap, uint64), 10, 0);
++        unsigned long long x = va_arg(ap, uint64);
++        char buf[32]; int j = 0;
++        do { buf[j++] = digits[x % 10]; } while((x /= 10) != 0);
++        while(--j >= 0) APPEND(buf[j]);
+         i += 2;
+       } else if(c0 == 'x'){
+-        printint(fd, va_arg(ap, uint32), 16, 0);
++        unsigned long long x = (unsigned long long)va_arg(ap, uint32);
++        char buf[32]; int j = 0;
++        do { buf[j++] = digits[x & 15]; } while((x >>= 4) != 0);
++        while(--j >= 0) APPEND(buf[j]);
+       } else if(c0 == 'l' && c1 == 'x'){
+-        printint(fd, va_arg(ap, uint64), 16, 0);
++        unsigned long long x = va_arg(ap, uint64);
++        char buf[32]; int j = 0;
++        do { buf[j++] = digits[x & 15]; } while((x >>= 4) != 0);
++        while(--j >= 0) APPEND(buf[j]);
+         i += 1;
+       } else if(c0 == 'l' && c1 == 'l' && c2 == 'x'){
+-        printint(fd, va_arg(ap, uint64), 16, 0);
++        unsigned long long x = va_arg(ap, uint64);
++        char buf[32]; int j = 0;
++        do { buf[j++] = digits[x & 15]; } while((x >>= 4) != 0);
++        while(--j >= 0) APPEND(buf[j]);
+         i += 2;
+       } else if(c0 == 'p'){
+-        printptr(fd, va_arg(ap, uint64));
++        uint64 x = va_arg(ap, uint64);
++        APPEND('0'); APPEND('x');
++        for (int k = 0; k < (int)(sizeof(uint64) * 2); k++, x <<= 4)
++          APPEND(digits[x >> (sizeof(uint64) * 8 - 4)]);
+       } else if(c0 == 'c'){
+-        putc(fd, va_arg(ap, uint32));
++        APPEND((char)va_arg(ap, uint32));
+       } else if(c0 == 's'){
+         if((s = va_arg(ap, char*)) == 0)
+           s = "(null)";
+         for(; *s; s++)
+-          putc(fd, *s);
++          APPEND(*s);
+       } else if(c0 == '%'){
+-        putc(fd, '%');
++        APPEND('%');
+       } else {
+         // Unknown % sequence.  Print it to draw attention.
+-        putc(fd, '%');
+-        putc(fd, c0);
++        APPEND('%');
++        APPEND(c0);
+       }
+-
+       state = 0;
+     }
+   }
+-}
+ 
++  FLUSH();
++}
++//############## LLM Generated Code Ends ##############
+ void
+ fprintf(int fd, const char *fmt, ...)
+ {
+diff --git a/user/schedulertest.c b/user/schedulertest.c
+index ad44064..4fb0d41 100644
+--- a/user/schedulertest.c
++++ b/user/schedulertest.c
+@@ -7,23 +7,21 @@ void cpu_bound_task(int id) {
+     volatile int counter = 0;
+     
+     printf("Process %d started at time %d\n", id, start_time);
+-    
+-    // CPU intensive loop
+-    for(int i = 0; i < 1000000; i++) {
++    //############## LLM Generated Code Begins ##############
++    // CPU intensive loop with NO intermediate output to prevent garbling
++    for(int i = 0; i < 1000000000; i++) {
+         counter++;
+-        if(i % 100000 == 0) {
+-            int current_time = uptime();
+-            printf("Process %d: iteration %d at time %d\n", id, i/100000, current_time);
+-        }
++        // printf("Count : %d\n", counter);
++        // No output during execution to prevent interference
+     }
+-    
++    //############## LLM Generated Code Ends ##############
+     int end_time = uptime();
+     printf("Process %d completed at time %d (duration: %d ticks)\n", 
+            id, end_time, end_time - start_time);
+ }
+ 
+ int main(int argc, char *argv[]) {
+-    int num_procs = 3;
++    int num_procs = 7;
+     if(argc > 1) {
+         num_procs = atoi(argv[1]);
+     }
+diff --git a/user/user.h b/user/user.h
+index 38543f4..e3dc778 100644
+--- a/user/user.h
++++ b/user/user.h
+@@ -25,6 +25,8 @@ char* sys_sbrk(int,int);
+ int pause(int);
+ int uptime(void);
+ int getreadcount(void);
++int set_priority(int);
++int get_vruntime(void);
+ 
+ // ulib.c
+ int stat(const char*, struct stat*);
+diff --git a/user/usys.pl b/user/usys.pl
+index 05223bf..00ed472 100755
+--- a/user/usys.pl
++++ b/user/usys.pl
+@@ -43,3 +43,5 @@ entry("sbrk");
+ entry("pause");
+ entry("uptime");
+ entry("getreadcount");
++entry("set_priority");
++entry("get_vruntime");
